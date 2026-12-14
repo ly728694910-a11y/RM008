@@ -1,0 +1,7 @@
+# CMake build outputs
+/build/
+
+# Version snapshots may contain copied build trees and vendor trees;
+# keep them out of the repository to limit size.
+versions/*/build/
+versions/*/Drivers/
