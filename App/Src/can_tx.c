@@ -1,130 +1,151 @@
 #include "can_tx.h"
-
 #include "bsp_can.h"
 #include "cmsis_os2.h"
 #include <string.h>
 
-enum
-{
-    TX_QUEUE_DEPTH = 32,
-    TX_MAILBOX_FLAGS = 7U
-};
+enum { TX_WAKE = 1U };
 
-typedef struct
-{
+typedef struct {
     uint16_t id;
     uint8_t data[8];
     uint32_t started, timeout_ms;
     volatile CanTxResult *result;
 } CanTxFrame;
 
-volatile CanTxStats g_can_tx;
-static osMessageQueueId_t s_queue;
-static osThreadId_t s_sender;
+// 每条总线独立排队，最多有一帧等待硬件完成，两条总线可以并行发送。
+typedef struct {
+    CAN_HandleTypeDef *can;
+    osMessageQueueId_t queue;
+    CanTxFrame active;
+    uint32_t mailbox;
+    volatile uint32_t completed_mailbox;
+} TxChannel;
+
+static TxChannel channels[TX_BUS_COUNT] = {
+    [TX_JOINT] = {.can = &hcan1},
+    [TX_WHEEL] = {.can = &hcan2}
+};
+volatile CanTxStats g_can_tx[TX_BUS_COUNT];
+static osThreadId_t sender;
+static void CanTx_Task(void *argument);
 
 int CanTx_Init(void)
 {
-    static const osMessageQueueAttr_t attrs = {.name = "canTxQueue"};
-    if (s_queue == NULL)
-    {
-        s_queue = osMessageQueueNew(TX_QUEUE_DEPTH, sizeof(CanTxFrame), &attrs);
+    static const osThreadAttr_t task = {
+        .name = "canTxTask", .stack_size = 1536U, .priority = osPriorityHigh
+    };
+    static const osMessageQueueAttr_t attrs[] = {
+        {.name = "can1TxQueue"}, {.name = "can2TxQueue"}
+    };
+    if (sender) return 1;
+    for (unsigned i = 0; i < TX_BUS_COUNT; ++i) {
+        channels[i].queue = osMessageQueueNew(8, sizeof(CanTxFrame), &attrs[i]);
+        if (!channels[i].queue ||
+            HAL_CAN_ActivateNotification(channels[i].can, CAN_IT_TX_MAILBOX_EMPTY) != HAL_OK)
+            return 0;
     }
-    if (s_queue == NULL)
-        return 0;
-    s_sender = osThreadGetId();
-    return s_sender != NULL &&
-           HAL_CAN_ActivateNotification(&hcan1, CAN_IT_TX_MAILBOX_EMPTY) == HAL_OK;
+    sender = osThreadNew(CanTx_Task, NULL, &task);
+    return sender != NULL;
 }
 
-int CanTx_Enqueue(uint16_t id, const uint8_t data[8], uint32_t timeout_ms,
-                    volatile CanTxResult *result)
+int CanTx_Enqueue(CanTxBus bus, uint16_t id, const uint8_t data[8],
+                  uint32_t timeout_ms, volatile CanTxResult *result)
 {
-    if (!s_queue || !result || !data || id > 0x7FFU || !timeout_ms ||
-        *result == CAN_TX_PENDING || *result == CAN_TX_CANCELLING)
-    {
-        ++g_can_tx.rejected;
+    if ((unsigned)bus >= TX_BUS_COUNT) return 0;
+    if (!sender || !data || !result || id > 0x7ffU || !timeout_ms) {
+        ++g_can_tx[bus].rejected;
         return 0;
     }
-    CanTxFrame frame = {.id = id, .started = HAL_GetTick(), .timeout_ms = timeout_ms, .result = result};
-    memcpy(frame.data, data, sizeof(frame.data));
+    if (*result == CAN_TX_PENDING) {
+        ++g_can_tx[bus].pending_rejected;
+        ++g_can_tx[bus].rejected;
+        return 0;
+    }
+    CanTxFrame frame = {.id = id, .started = HAL_GetTick(),
+                        .timeout_ms = timeout_ms, .result = result};
+    memcpy(frame.data, data, sizeof frame.data);
     *result = CAN_TX_PENDING;
-    if (osMessageQueuePut(s_queue, &frame, 0U, 0U) != osOK)
-    {
+    if (osMessageQueuePut(channels[bus].queue, &frame, 0, 0) != osOK) {
         *result = CAN_TX_FAILED;
-        ++g_can_tx.rejected;
+        ++g_can_tx[bus].queue_full;
+        ++g_can_tx[bus].rejected;
         return 0;
     }
-    ++g_can_tx.queued;
+    ++g_can_tx[bus].queued;
+    (void)osThreadFlagsSet(sender, TX_WAKE);
     return 1;
 }
 
-/* 同一任务在处理队列前标记取消，避免发出本周期已入队的旧指令。 */
-void CanTx_Cancel(volatile CanTxResult *result)
+// 每条总线最多一帧在途。先保存完成邮箱，再唤醒任务，合并唤醒不会丢失完成状态。
+static void TxComplete(CAN_HandleTypeDef *can, uint32_t mailbox)
 {
-    if (result && *result == CAN_TX_PENDING)
-        *result = CAN_TX_CANCELLING;
+    if (!sender || (can != &hcan1 && can != &hcan2)) return;
+    CanTxBus bus = can == &hcan1 ? TX_JOINT : TX_WHEEL;
+    channels[bus].completed_mailbox = mailbox;
+    ++g_can_tx[bus].complete_irq;
+    (void)osThreadFlagsSet(sender, TX_WAKE);
 }
 
-static void TxComplete(CAN_HandleTypeDef *hcan, uint32_t mask)
+void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *can) { TxComplete(can, CAN_TX_MAILBOX0); }
+void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef *can) { TxComplete(can, CAN_TX_MAILBOX1); }
+void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef *can) { TxComplete(can, CAN_TX_MAILBOX2); }
+
+static void Finish(CanTxBus bus, CanTxResult status)
 {
-    if (hcan == &hcan1 && s_sender)
-        (void)osThreadFlagsSet(s_sender, mask);
+    TxChannel *ch = &channels[bus];
+    if (status == CAN_TX_OK) ++g_can_tx[bus].completed;
+    else ++g_can_tx[bus].errors;
+    *ch->active.result = status;
+    ch->active.result = NULL;
 }
 
-void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan)
+// 不在任何一条总线上阻塞等待，超时后等硬件释放邮箱再处理下一帧。
+static int Service(CanTxBus bus)
 {
-    TxComplete(hcan, CAN_TX_MAILBOX0);
-}
-void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef *hcan)
-{
-    TxComplete(hcan, CAN_TX_MAILBOX1);
-}
-void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef *hcan)
-{
-    TxComplete(hcan, CAN_TX_MAILBOX2);
-}
-
-static int Transmit(CanTxFrame *frame)
-{
-    CAN_TxHeaderTypeDef header = {.StdId = frame->id, .IDE = CAN_ID_STD, .RTR = CAN_RTR_DATA, .DLC = 8};
-    uint32_t mailbox;
-    (void)osThreadFlagsClear(TX_MAILBOX_FLAGS);
-    uint32_t age = HAL_GetTick() - frame->started;
-    if (age >= frame->timeout_ms || *frame->result == CAN_TX_CANCELLING)
-    {
-        ++g_can_tx.expired;
-        return 0;
+    TxChannel *ch = &channels[bus];
+    CanTxFrame *f = &ch->active;
+    if (f->result) {
+        if (ch->completed_mailbox != ch->mailbox &&
+            HAL_GetTick() - f->started < f->timeout_ms) return 1;
+        if (ch->completed_mailbox == ch->mailbox) {
+            Finish(bus, CAN_TX_OK);
+        } else {
+            g_can_tx[bus].timeout_tsr = ch->can->Instance->TSR;
+            g_can_tx[bus].timeout_esr = ch->can->Instance->ESR;
+            (void)HAL_CAN_AbortTxRequest(ch->can, ch->mailbox);
+            ++g_can_tx[bus].mailbox_expired;
+            ++g_can_tx[bus].expired;
+            Finish(bus, CAN_TX_FAILED);
+        }
     }
-    if (HAL_CAN_AddTxMessage(&hcan1, &header, frame->data, &mailbox) != HAL_OK)
-        return 0;
-
-    /* 发送中断通知对应邮箱。超时撤销硬件自动重发。 */
-    age = HAL_GetTick() - frame->started;
-    if (age < frame->timeout_ms)
-    {
-        uint32_t ticks = ((frame->timeout_ms - age) * osKernelGetTickFreq() + 999U) / 1000U;
-        uint32_t flags = osThreadFlagsWait(mailbox, osFlagsWaitAny, ticks);
-        if (!(flags & osFlagsError) && (flags & mailbox))
+    if (ch->mailbox && HAL_CAN_IsTxMessagePending(ch->can, ch->mailbox)) return 1;
+    while (osMessageQueueGet(ch->queue, f, NULL, 0) == osOK) {
+        if (HAL_GetTick() - f->started >= f->timeout_ms) {
+            ++g_can_tx[bus].queue_expired;
+            ++g_can_tx[bus].expired;
+            Finish(bus, CAN_TX_FAILED);
+            continue;
+        }
+        CAN_TxHeaderTypeDef header = {.StdId = f->id, .IDE = CAN_ID_STD,
+                                     .RTR = CAN_RTR_DATA, .DLC = 8};
+        // 旧邮箱已释放，在提交前仅清除本总线的记录，不改写线程通知。
+        ch->completed_mailbox = 0;
+        if (HAL_CAN_AddTxMessage(ch->can, &header, f->data, &ch->mailbox) == HAL_OK)
             return 1;
+        ++g_can_tx[bus].submit_failed;
+        Finish(bus, CAN_TX_FAILED);
     }
-    (void)HAL_CAN_AbortTxRequest(&hcan1, mailbox);
     return 0;
 }
 
-static void ProcessFrame(CanTxFrame *frame)
+static void CanTx_Task(void *argument)
 {
-    int ok = Transmit(frame);
-    if (ok)
-        ++g_can_tx.completed;
-    else
-        ++g_can_tx.errors;
-    *frame->result = ok ? CAN_TX_OK : CAN_TX_FAILED;
-}
-
-void CanTx_Process(void)
-{
-    CanTxFrame frame;
-    /* No wait for new messages. Transmit still waits for a bounded TX IRQ. */
-    while (osMessageQueueGet(s_queue, &frame, NULL, 0U) == osOK)
-        ProcessFrame(&frame);
+    (void)argument;
+    uint32_t wait = osWaitForever;
+    for (;;) {
+        (void)osThreadFlagsWait(TX_WAKE, osFlagsWaitAny, wait);
+        int busy = Service(TX_JOINT);
+        busy |= Service(TX_WHEEL);
+        wait = busy ? 1U : osWaitForever;
+    }
 }

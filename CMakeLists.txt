@@ -12,9 +12,11 @@ target_sources(${PROJECT_NAME} PRIVATE
     App/Src/app_tasks.c
     App/Src/can_tx.c
     App/Src/motor_ctrl.c
+    App/Src/wheel_ctrl.c
     App/Src/motor_scan.c
     App/Src/motor_torque.c
     BSP/Src/bsp_can.c
+    BSP/Src/bsp_m3508.c
     BSP/Src/bsp_rc.c
 )
 target_include_directories(${PROJECT_NAME} PRIVATE

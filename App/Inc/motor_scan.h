@@ -1,9 +1,9 @@
 #ifndef MOTOR_SCAN_H
 #define MOTOR_SCAN_H
 
-#include <stdint.h>
+#include "bsp_m3508.h"
 
-enum { MOTOR_SCAN_FIRST_ID = 4, MOTOR_SCAN_MAX_ID = 5 };
+enum { MOTOR_SCAN_MAX_ID = 5 };
 
 typedef struct {
     int8_t temperature_c;
@@ -13,18 +13,11 @@ typedef struct {
 } MotorStatus;
 
 typedef struct {
-    uint8_t done;
-    uint8_t failed_id; /* Nonzero if transmission failed or timed out. */
-    uint8_t count;
-    uint8_t ids[MOTOR_SCAN_MAX_ID];
-    MotorStatus status[MOTOR_SCAN_MAX_ID + 1]; /* Indexed by motor ID, slot zero unused. */
-    uint32_t can_esr;
+    uint8_t done, joint_mask, wheel_mask;
+    WheelFeedback wheels[WHEEL_COUNT];
 } MotorScan;
 
 extern volatile MotorScan g_motor_scan;
 void MotorScan_Start(void);
-void MotorScan_Poll(void);
-int MotorScan_TorqueActive(void);
-
+void MotorScan_Poll(uint32_t now);
 #endif
-

@@ -3,6 +3,7 @@
 #include "cmsis_os2.h"
 #include "can_tx.h"
 #include "bsp_rc.h"
+#include "wheel_ctrl.h"
 #include "main.h"
 #include <stddef.h>
 
@@ -148,6 +149,7 @@ typedef struct
 
 // 仅由电机控制任务读写，跨周期保存。
 static MotorControlState ctrl;
+static volatile CanTxResult joint_tx[6];
 
 // 更新编码器圈数，确认四台电机均已使能、反馈正常且未过温。
 static int Motor_GetFeedback(uint32_t now)
@@ -156,6 +158,11 @@ static int Motor_GetFeedback(uint32_t now)
     for (uint8_t k = 0; k < JOINT_COUNT; ++k)
     {
         uint8_t id = joint_ids[k];
+        CanTxResult tx = joint_tx[id];
+        if (tx == CAN_TX_OK)
+            ctrl.enabled[id] = 1;
+        else if (ctrl.active)
+            g_path_fault = 4;
         UpdateAngle(id);
         if (!ctrl.enabled[id] || !g_torque[id].received ||
             (int32_t)(now - g_torque[id].last_rx) > 50 ||
@@ -185,14 +192,16 @@ static void Motor_CheckState(int ready, uint32_t now)
 {
     // 串口中断可能在读取期间发布新帧，确保按键和时间来自同一帧。
     uint32_t frames, last_rx;
-    uint8_t down;
+    uint8_t buttons;
     do
     {
         frames = g_rc.frames;
         last_rx = g_rc.last_rx_ms;
-        down = g_rc.buttons_u & RC_SWITCH_1_MASK;
+        buttons = g_rc.buttons_u;
     } while (frames != g_rc.frames);
     int online = frames && HAL_GetTick() - last_rx <= RC_TIMEOUT_MS;
+    uint8_t down = buttons & RC_SWITCH_1_MASK;
+    Wheel_CheckSwitch(online, buttons);
 
     if (ctrl.active && !ready)
         g_path_fault = 1;
@@ -292,7 +301,6 @@ static void Motor_Control(uint32_t now)
 // 按电机 ID 顺序发送使能、零扭矩或速度指令。
 static void Motor_Send(void)
 {
-    static volatile CanTxResult result[6];
     const uint8_t enable[8] = {0x88};
     const uint8_t zero_iq[8] = {0xA1};
     for (uint8_t k = 0; k < JOINT_COUNT; ++k)
@@ -308,15 +316,7 @@ static void Motor_Send(void)
                 speed_frame[4 + i] = (uint8_t)(raw >> (8 * i));
             cmd = speed_frame;
         }
-        if (CanTx_Enqueue(0x140U + id, cmd, 4U, &result[id]))
-        {
-            CanTx_Process();
-            if (result[id] == CAN_TX_OK)
-                ctrl.enabled[id] = 1;
-            else if (ctrl.active)
-                g_path_fault = 4;
-        }
-        else if (ctrl.active)
+        if (!CanTx_Enqueue(TX_JOINT, 0x140U + id, cmd, 4U, &joint_tx[id]) && ctrl.active)
             g_path_fault = 4;
         if (g_path_fault)
         {
@@ -349,18 +349,19 @@ static void Trajectory_Advance(uint32_t now)
 static void MotorCtrl_Task(void *argument)
 {
     (void)argument;
-    if (!CanTx_Init())
-        Error_Handler();
+    MotorScan_Start();
 
     uint32_t next = osKernelGetTickCount();
     for (;;)
     {
         uint32_t now = HAL_GetTick();
+        MotorScan_Poll(now);
         int ready = Motor_GetFeedback(now);
         Motor_CheckState(ready, now);
         Trajectory_Update(now);
         Motor_Control(now);
         Motor_Send();
+        Wheel_Control(now);
         Trajectory_Advance(now);
 
         next += 4U;
