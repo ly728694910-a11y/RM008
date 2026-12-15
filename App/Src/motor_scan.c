@@ -180,6 +180,15 @@ static uint16_t ReadLE16(const uint8_t *p)
 void BSP_CAN_OnRxFrame(CAN_HandleTypeDef *hcan,
                        const CAN_RxHeaderTypeDef *header, const uint8_t *data)
 {
+    /* Joint startup receives A1/A2 replies without starting the scanner.
+       Left leg: ID 1 (beta), ID 2 (alpha); right leg: ID 3 (alpha), ID 5 (beta). */
+    if (motor_run.phase == IDLE_PHASE && hcan == &hcan1 && header->DLC == 8 &&
+        (header->StdId == BASE_ID + 1 || header->StdId == BASE_ID + 2 ||
+         header->StdId == BASE_ID + 3 || header->StdId == BASE_ID + 5) &&
+        (data[0] == TORQUE_CMD || data[0] == 0xA2U || data[0] == 0xA4U)) {
+        MotorTorque_Feedback((uint8_t)(header->StdId - BASE_ID), data);
+        return;
+    }
     /* BSP already checks for standard data frames. Accept one reply per slot. */
     uint8_t id = waiting_id;
     if (hcan != &hcan1 || header->DLC != 8 || header->StdId < BASE_ID + MOTOR_SCAN_FIRST_ID ||

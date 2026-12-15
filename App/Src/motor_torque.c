@@ -2,7 +2,7 @@
 #include "bsp_can.h"
 #include <math.h>
 
-volatile MotorTorque g_torque[MOTOR_SCAN_MAX_ID + 1]; /* ID 1..4, index 0 unused */
+volatile MotorTorque g_torque[MOTOR_SCAN_MAX_ID + 1]; /* ID 1..5, index 0 unused */
 
 void MotorTorque_Begin(uint8_t id, uint32_t now)
 {

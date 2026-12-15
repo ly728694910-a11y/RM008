@@ -12,7 +12,7 @@ typedef struct {
     uint8_t fault;
 } MotorTorque;
 
-extern volatile MotorTorque g_torque[MOTOR_SCAN_MAX_ID + 1]; /* ID 1..4, index 0 unused */
+extern volatile MotorTorque g_torque[MOTOR_SCAN_MAX_ID + 1]; /* ID 1..5, index 0 unused */
 void MotorTorque_Begin(uint8_t id, uint32_t now);
 void MotorTorque_Feedback(uint8_t id, const uint8_t data[8]);
 /* Called every 4 ms from the foreground. Zero until the first reply. */

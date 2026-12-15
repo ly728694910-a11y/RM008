@@ -3,8 +3,99 @@
 #include "cmsis_os2.h"
 #include "can_tx.h"
 #include "main.h"
-#include "motor_torque.h"
 #include <stddef.h>
+
+#include "motor_torque.h"
+#include "left_foot_path.h"
+#include <math.h>
+#include <stdlib.h>
+
+// 1：上电前摆好机械零位，左右腿四台反馈就绪后自动启动一次。0：手动启动。
+#define LEFT_PATH_AUTO_START 0U
+
+typedef struct {
+    uint16_t first_encoder, last_encoder;
+    int32_t turns;
+    float angle_rad, startup_rad;
+    uint32_t feedback_count;
+} JointState;
+
+/* 电机 ID -> 关节：左腿 1=beta、2=alpha（参考 dir -1）；右腿 3=alpha、5=beta（参考 dir +1）。
+   At arm: beta = -0.363 rad, alpha = -2.657 rad. */
+enum { JOINT_COUNT = 4 };
+static const uint8_t joint_ids[JOINT_COUNT] = {1, 2, 3, 5};
+static const uint8_t joint_col[6] = {[1] = 1, [2] = 0, [3] = 0, [5] = 1}; /* 0=alpha, 1=beta */
+static const int8_t joint_dir[6] = {
+    [1] = BETA_DIRECTION, [2] = ALPHA_DIRECTION,
+    [3] = ALPHA_DIRECTION_R, [5] = BETA_DIRECTION_R};
+static const float startup_rad[6] = {
+    [1] = -0.363f, [2] = -2.657f, [3] = -2.657f, [5] = -0.363f};
+volatile JointState g_joint[6];
+
+static void UpdateAngle(uint8_t id)
+{
+    volatile JointState *joint = &g_joint[id];
+    uint32_t count = g_torque[id].received;
+    if (!count || count == joint->feedback_count) return;
+    uint16_t enc = g_torque[id].feedback.encoder_raw;
+    int32_t diff = (int32_t)enc - joint->last_encoder;
+    int speed = g_torque[id].feedback.speed_raw;
+    if (!joint->feedback_count)
+        joint->first_encoder = enc;
+    else if ((speed > 300 && diff < -10000) || diff < -32768)
+        ++joint->turns;
+    else if ((speed < -300 && diff > 10000) || diff > 32768)
+        --joint->turns;
+    joint->last_encoder = enc;
+    joint->feedback_count = count;
+}
+
+// Watch 运行开关：1 从机械零位开始，0 停止并释放扭矩（左右腿一起）。
+volatile uint8_t g_left_path_run = 0;
+enum { IDLE, APPROACH, FORWARD, REVERSE };
+volatile uint32_t g_path_fault, g_path_cycles, g_path_stage;
+volatile float g_joint_error_deg[6];
+volatile uint32_t g_left_path_point;
+
+static int Calibrated(void)
+{
+    return (ALPHA_DIRECTION == 1 || ALPHA_DIRECTION == -1) &&
+           (BETA_DIRECTION == 1 || BETA_DIRECTION == -1) &&
+           (ALPHA_DIRECTION_R == 1 || ALPHA_DIRECTION_R == -1) &&
+           (BETA_DIRECTION_R == 1 || BETA_DIRECTION_R == -1);
+}
+
+enum { LAST_POINT = sizeof(left_path_deg)/sizeof(left_path_deg[0]) - 1,
+       APPROACH_MS = 11000, SEGMENT_MS = 80, RAMP_MS = 500, TOTAL_MS = LAST_POINT * SEGMENT_MS + RAMP_MS };
+volatile uint32_t g_path_elapsed_ms;
+volatile float g_path_peak_error;
+
+// 两关节共用梯形速度曲线，起止各用 0.5 秒加减速。
+static float PathPhase(uint32_t ms, float *rate)
+{
+    if (ms >= TOTAL_MS) {
+        *rate = 0;
+        return LAST_POINT;
+    }
+    float t = ms;
+    float scale = 1000.0f / SEGMENT_MS;
+    if (ms < RAMP_MS) {
+        *rate = scale * t / RAMP_MS;
+        return t * t / (2.0f * RAMP_MS * SEGMENT_MS);
+    }
+    if (ms > TOTAL_MS - RAMP_MS) {
+        t = TOTAL_MS - ms;
+        *rate = scale * t / RAMP_MS;
+        return LAST_POINT - t * t / (2.0f * RAMP_MS * SEGMENT_MS);
+    }
+    *rate = scale;
+    return (t - 0.5f * RAMP_MS) / SEGMENT_MS;
+}
+
+static int64_t EncoderCount(uint8_t id)
+{
+    return (int64_t)g_joint[id].turns * 65536 + g_joint[id].last_encoder;
+}
 
 static osThreadId_t s_motor_ctrl_task_handle;
 static const osThreadAttr_t s_motor_ctrl_task_attributes = {
@@ -25,60 +116,179 @@ void MotorCtrl_TaskCreate(void)
     }
 }
 
+typedef struct {
+    uint8_t enabled[6], active, auto_start_pending;
+    int64_t origin[6];
+    uint32_t stage, point, since, settled, duration;
+    float phase, rate, feed[6];
+    int reached;
+} MotorControlState;
+
+// 仅由电机控制任务读写，跨周期保存。
+static MotorControlState ctrl = {.auto_start_pending = LEFT_PATH_AUTO_START};
+
+// 更新编码器圈数，确认四台电机均已使能、反馈正常且未过温。
+static int Motor_GetFeedback(uint32_t now)
+{
+    int ready = Calibrated();
+    for (uint8_t k = 0; k < JOINT_COUNT; ++k) {
+        uint8_t id = joint_ids[k];
+        UpdateAngle(id);
+        if (!ctrl.enabled[id] || !g_torque[id].received ||
+            (int32_t)(now - g_torque[id].last_rx) > 50 ||
+            g_torque[id].feedback.temperature_c >= 60)
+            ready = 0;
+    }
+    return ready;
+}
+
+static void Trajectory_Start(uint32_t now)
+{
+    ctrl.point = ctrl.settled = 0;
+    g_path_peak_error = 0;
+    ctrl.since = now;
+    for (uint8_t k = 0; k < JOINT_COUNT; ++k) {
+        uint8_t id = joint_ids[k];
+        ctrl.origin[id] = EncoderCount(id);
+    }
+    ctrl.active = 1;
+    ctrl.stage = APPROACH;
+    g_path_cycles = 0;
+}
+
+// 处理手动开关、一次性自动启动和运行中反馈异常。
+static void Motor_CheckState(int ready, uint32_t now)
+{
+    if (ctrl.active && !ready) g_path_fault = 1;
+    if (!ready || g_path_fault) g_left_path_run = 0;
+    else if (ctrl.auto_start_pending) {
+        ctrl.auto_start_pending = 0;
+        g_left_path_run = 1;
+    }
+    if (!g_left_path_run) ctrl.active = 0;
+    else if (!ctrl.active) Trajectory_Start(now);
+}
+
+// 计算四个关节共用的轨迹进度和速率。
+static void Trajectory_Update(uint32_t now)
+{
+    ctrl.duration = ctrl.stage == APPROACH ? APPROACH_MS : TOTAL_MS;
+    if (!ctrl.active) return;
+
+    ctrl.phase = ctrl.rate = 0;
+    g_path_elapsed_ms = now - ctrl.since;
+    if (ctrl.stage != APPROACH) {
+        ctrl.phase = PathPhase(g_path_elapsed_ms, &ctrl.rate);
+        if (ctrl.stage == REVERSE) {
+            ctrl.phase = LAST_POINT - ctrl.phase;
+            ctrl.rate = -ctrl.rate;
+        }
+    }
+    ctrl.point = (uint32_t)ctrl.phase;
+}
+
+// 对单个关节进行插值，计算跟踪误差和前馈速度。
+static void Motor_UpdateJoint(uint8_t id)
+{
+    unsigned col = joint_col[id];
+    int sign = joint_dir[id];
+    float actual = (EncoderCount(id) - ctrl.origin[id]) * (360.0f / (65536.0f * 8.0f));
+    float from = left_path_deg[ctrl.point][col];
+    float step = ctrl.point < LAST_POINT ? left_path_deg[ctrl.point + 1][col] - from : 0;
+    // alpha 经 -180° 连续过渡到 -192.85°。
+    float start = startup_rad[id] * (180.0f / 3.14159265f);
+    float first = left_path_deg[0][col] - (col == 0 ? 360.0f : 0.0f);
+    float travel = first - start;
+    float target = travel + (from - left_path_deg[0][col]) + (ctrl.phase - ctrl.point) * step;
+    float velocity = step * ctrl.rate;
+    if (ctrl.stage == APPROACH) {
+        float u = fminf(1.0f, (float)g_path_elapsed_ms / APPROACH_MS);
+        target = travel * u * u * (3.0f - 2.0f * u);
+        velocity = travel * 6.0f * u * (1.0f - u) * (1000.0f / APPROACH_MS);
+    }
+    g_joint[id].startup_rad = startup_rad[id];
+    g_joint[id].angle_rad = startup_rad[id] + sign * actual * (3.14159265f / 180.0f);
+    target *= sign;
+    float error = target - actual;
+    ctrl.feed[id] = sign * 8.0f * velocity;
+    if (fabsf(error) > g_path_peak_error) g_path_peak_error = fabsf(error);
+    g_joint_error_deg[id] = error;
+    if (fabsf(error) > 0.25f) ctrl.reached = 0;
+    if (fabsf(error) > 5.0f || abs((int)g_torque[id].feedback.speed_raw) > 480)
+        g_path_fault = 2;
+}
+
+static void Motor_Control(uint32_t now)
+{
+    ctrl.reached = 1;
+    if (ctrl.active) {
+        for (uint8_t k = 0; k < JOINT_COUNT; ++k)
+            Motor_UpdateJoint(joint_ids[k]);
+        if (now - ctrl.since > ctrl.duration + 2500U) g_path_fault = 3;
+    }
+    if (g_path_fault) { ctrl.active = 0; g_left_path_run = 0; }
+    g_path_stage = ctrl.active ? ctrl.stage : IDLE;
+    g_left_path_point = ctrl.point;
+}
+
+// 按电机 ID 顺序发送使能、零扭矩或速度指令。
+static void Motor_Send(void)
+{
+    static volatile CanTxResult result[6];
+    const uint8_t enable[8] = {0x88};
+    const uint8_t zero_iq[8] = {0xA1};
+    for (uint8_t k = 0; k < JOINT_COUNT; ++k) {
+        uint8_t id = joint_ids[k];
+        const uint8_t *cmd = ctrl.enabled[id] ? zero_iq : enable;
+        uint8_t speed_frame[8] = {0xA2};
+        if (ctrl.active) {
+            float speed_dps = fmaxf(-144.0f, fminf(144.0f, ctrl.feed[id] + 40.0f * g_joint_error_deg[id]));
+            uint32_t raw = (uint32_t)(int32_t)lroundf(100.0f * speed_dps);
+            for (unsigned i = 0; i < 4; ++i) speed_frame[4+i] = (uint8_t)(raw >> (8*i));
+            cmd = speed_frame;
+        }
+        if (CanTx_Enqueue(0x140U + id, cmd, 4U, &result[id])) {
+            CanTx_Process();
+            if (result[id] == CAN_TX_OK) ctrl.enabled[id] = 1;
+            else if (ctrl.active) g_path_fault = 4;
+        } else if (ctrl.active) g_path_fault = 4;
+        if (g_path_fault) { ctrl.active = 0; g_left_path_run = 0; }
+    }
+}
+
+// 到达阶段终点并连续稳定 25 个周期后切换方向。
+static void Trajectory_Advance(uint32_t now)
+{
+    if (ctrl.active && g_path_elapsed_ms >= ctrl.duration && ctrl.reached) {
+        if (++ctrl.settled >= 25) {
+            if (ctrl.stage == REVERSE) ++g_path_cycles;
+            ctrl.stage = ctrl.stage == FORWARD ? REVERSE : FORWARD;
+            ctrl.since = now;
+            ctrl.settled = 0;
+        }
+    } else {
+        ctrl.settled = 0;
+    }
+}
+
 static void MotorCtrl_Task(void *argument)
 {
-    const uint32_t period = 4;
-    uint32_t next = osKernelGetTickCount();
     (void)argument;
+    if (!CanTx_Init()) Error_Handler();
 
-    // 初始化CAN发送队列
-    if (!CanTx_Init())
-    {
-        Error_Handler();
-    }
+    uint32_t next = osKernelGetTickCount();
+    for (;;) {
+        uint32_t now = HAL_GetTick();
+        int ready = Motor_GetFeedback(now);
+        Motor_CheckState(ready, now);
+        Trajectory_Update(now);
+        Motor_Control(now);
+        Motor_Send();
+        Trajectory_Advance(now);
 
-    // 发送状态
-    static volatile CanTxResult result = CAN_TX_IDLE;
-
-    int16_t iq = 0;
-
-    // CAN发送数据
-    uint8_t data[8] = {0xA1, 0, 0, 0, 0, 0, 0, 0};
-
-    for (;;)
-    {
-        int16_t speed = g_torque[4].feedback.speed_raw;
-
-        // 转换为输出轴转速 rpm，按8:1减速比计算
-        float rpm = speed / 48.0f;
-        int got_feedback = (g_torque[4].received > 0);
-        int feedback_timeout = ((int32_t)(HAL_GetTick() - g_torque[4].last_rx) > 50);
-        if (got_feedback && feedback_timeout)
-            g_torque[4].fault = 1;
-
-        int feedback_ok = got_feedback && (g_torque[4].fault == 0);
-
-        if (feedback_ok && (rpm <= 40) && (rpm >= -40))
-            iq = 40; // 通信正常：持续发 iq=4
-        else
-            iq = 0; // 没通过信或出过故障：不发扭矩
-
-        // 打包Iq数据
-        data[4] = (uint16_t)iq & 0xFF;
-        data[5] = (uint16_t)iq >> 8;
-
-        // 将4号电机的数据写入队列
-        CanTx_Enqueue(0x144, data, 4, &result);
-
-        // 从队列取出数据，发送到CAN邮箱
-        CanTx_Process();
-
-        // 4ms周期调度
-        next += period;
-
-        if (osDelayUntil(next) != osOK)
-        {
-            osDelay(period);
+        next += 4U;
+        if (osDelayUntil(next) != osOK) {
+            osDelay(4U);
             next = osKernelGetTickCount();
         }
     }

@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-enum { MOTOR_SCAN_FIRST_ID = 4, MOTOR_SCAN_MAX_ID = 4 };
+enum { MOTOR_SCAN_FIRST_ID = 4, MOTOR_SCAN_MAX_ID = 5 };
 
 typedef struct {
     int8_t temperature_c;
