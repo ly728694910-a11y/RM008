@@ -15,6 +15,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     App/Src/motor_scan.c
     App/Src/motor_torque.c
     BSP/Src/bsp_can.c
+    BSP/Src/bsp_rc.c
 )
 target_include_directories(${PROJECT_NAME} PRIVATE
     App/Inc
