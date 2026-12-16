@@ -30,6 +30,13 @@ CAN2 接两台 C620，左 ID2、右 ID3。0x200 组帧的 ID1、4 电流槽固�
 - 轮速过高、过低或反转均不会触发速度停机。电流指令限幅为 ±16000，堵转时速度环可能持续增大电流。请勿用手阻挡轮子。
 - 有效遥控帧中断超过 300 ms 或任一轮反馈超过 20 ms 未刷新，控制器请求两轮零电流。故障恢复后需重新拨下再推上。总线故障时无法保证撤扭帧送达，遥控接收器若持续转发旧帧也无法由帧超时识别。
 
+## IMU 姿态采集
+
+USART6 使用 PG9 接收、PG14 发送，串口参数为 115200 8N1。[DMA 接收代码](BSP/Src/bsp_imu.c)在空闲或缓冲区满时保存数据并释放信号量。[IMU_Task](App/Src/app_imu.c) 被唤醒后校验并解析数据，优先级为 High，栈空间为 1024 字节。任务开关为 [APP_ENABLE_IMU](App/Src/app_tasks.c)。
+
+- 在调试器中查看 `g_imu.Pitch`（°）、`g_imu.Gyro_Y`（°/s）和 `g_imu.Z_Acc`（g）。通过 `g_imu.checksum_errors` 和 `g_imu_rx` 排查通信异常。
+- 2026-12-16 静态实测中，加速度、角速度、姿态角各约 200 Hz，约 25 秒采样期间未记录校验错误、串口错误或缓冲区丢块。尚未验证动态轴向，姿态数据未接入电机闭环。
+
 ## 仿真
 
 在 MATLAB 中进入 [matlab_code](matlab_code)，运行 `LeftLegStartup` 查看初始姿态，运行 `LeftLegAnimation` 查看左腿动画。固件使用的关节角度表见 [left_foot_path.h](App/Inc/left_foot_path.h)。

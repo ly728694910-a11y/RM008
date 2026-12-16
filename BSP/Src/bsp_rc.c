@@ -69,9 +69,8 @@ void BSP_RC_Start(void)
         ++g_rc.start_errors;
 }
 
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *uart, uint16_t size)
+void BSP_RC_OnReceive(uint16_t size)
 {
-    if (uart != &huart2 || HAL_UARTEx_GetRxEventType(uart) == HAL_UART_RXEVENT_HT) return;
     const uint8_t *data = buffers[current];
     current ^= 1U;
     BSP_RC_Start();
@@ -79,9 +78,8 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *uart, uint16_t size)
     for (unsigned i = 0; i < size; ++i) ReceiveByte(data[i]);
 }
 
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
+void BSP_RC_OnError(void)
 {
-    if (uart != &huart2) return;
     ++g_rc.uart_errors;
     used = 0;
     BSP_RC_Start();

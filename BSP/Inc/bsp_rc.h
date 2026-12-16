@@ -16,5 +16,7 @@ typedef struct {
 // 停止接收时保留上次的值，控制任务需检查有效帧时间。
 extern volatile RcReceiver g_rc;
 void BSP_RC_Start(void);
+void BSP_RC_OnReceive(uint16_t size);
+void BSP_RC_OnError(void);
 
 #endif
