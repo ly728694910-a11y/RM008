@@ -11,6 +11,9 @@ add_subdirectory(cmake/stm32cubemx)
 target_sources(${PROJECT_NAME} PRIVATE
     App/Src/app_tasks.c
     App/Src/app_imu.c
+    App/Src/lqr.c
+    App/Src/leg_height.c
+    App/Src/align_log.c
     App/Src/can_tx.c
     App/Src/motor_ctrl.c
     App/Src/wheel_ctrl.c

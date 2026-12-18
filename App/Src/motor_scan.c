@@ -1,9 +1,27 @@
 #include "motor_scan.h"
+#include "bsp_imu.h"
 #include "motor_torque.h"
 #include "bsp_can.h"
 
 volatile MotorScan g_motor_scan;
 static uint32_t started;
+
+// USART6, its DMA and both CAN RX interrupts share preemption priority 5.
+// Capture before returning from the IMU callback so later CAN frames stay out.
+void BSP_IMU_CaptureMotors(FeedbackStamp *out)
+{
+    static const uint8_t ids[] = {1, 2, 3, 5};
+    for (unsigned i = 0; i < sizeof ids; ++i) {
+        const volatile MotorTorque *m = &g_torque[ids[i]];
+        *out++ = (FeedbackStamp){m->last_rx_us, m->last_rx, m->received,
+            m->feedback.encoder_raw, m->feedback.speed_raw, m->feedback.iq_raw};
+    }
+    for (unsigned i = 0; i < WHEEL_COUNT; ++i) {
+        WheelFeedback m = M3508_Read(i);
+        *out++ = (FeedbackStamp){m.last_rx_us, m.last_rx, m.received,
+            m.encoder, m.speed_rpm, m.current};
+    }
+}
 
 void MotorScan_Start(void)
 {

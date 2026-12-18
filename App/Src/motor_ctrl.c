@@ -9,6 +9,7 @@
 
 #include "motor_torque.h"
 #include "left_foot_path.h"
+#include "leg_height.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -150,6 +151,49 @@ typedef struct
 // 仅由电机控制任务读写，跨周期保存。
 static MotorControlState ctrl;
 static volatile CanTxResult joint_tx[6];
+static uint8_t balance_armed;
+
+// Capture the mechanical datum once per boot, never re-zero at a raised pose.
+static void Balance_Check(int online, uint8_t buttons, uint8_t knob, int ready, uint32_t now)
+{
+    static int64_t home[6];
+    static int calibrated;
+    int requested = !(buttons & RC_SWITCH_3_MASK);
+    int neutral = (buttons & RC_SWITCH_1_MASK) && (buttons & RC_SWITCH_2_MASK);
+    int ok = ready && !g_path_fault && !ctrl.active && neutral;
+    int starting = !g_wheel.balancing;
+    if (!requested || starting) Height_Reset(knob);
+    if (starting && knob > HEIGHT_KNOB_ZERO) ok = 0;
+    float actual[6] = {0};
+    for (unsigned k = 0; k < JOINT_COUNT; ++k) {
+        uint8_t id = joint_ids[k];
+        if (joint_tx[id] != CAN_TX_OK || (int32_t)(now - g_torque[id].last_rx) > 10)
+            ok = 0;
+        if (!requested) continue;
+        if (!calibrated) home[id] = EncoderCount(id);
+        actual[id] = (EncoderCount(id) - home[id]) * (360.0f / (65536.0f * 8.0f));
+        g_joint[id].angle_rad = startup_rad[id] + joint_dir[id]*actual[id]*0.01745329252f;
+        if ((starting && fabsf(actual[id]) > 2.0f) || abs((int)g_torque[id].feedback.speed_raw) > 480)
+            ok = 0;
+    }
+    if (requested && ok) {
+        if (!Height_Update(knob, g_joint[2].angle_rad, g_joint[1].angle_rad,
+                           g_joint[3].angle_rad, g_joint[5].angle_rad))
+            ok = 0;
+        for (unsigned k = 0; k < JOINT_COUNT; ++k) {
+            uint8_t id = joint_ids[k];
+            unsigned col = joint_col[id];
+            float target = joint_dir[id] * g_height.delta_deg[col];
+            g_joint_error_deg[id] = target - actual[id];
+            ctrl.feed[id] = joint_dir[id] * 8.0f * g_height.rate_dps[col];
+            if (fabsf(g_joint_error_deg[id]) > 5.0f) ok = 0;
+        }
+    }
+    Wheel_BalanceRequest(requested, balance_armed, ok, now);
+    if (g_wheel.balancing) calibrated = 1;
+    else if (requested) Height_Reset(knob);
+    balance_armed = online && !requested && neutral && ok;
+}
 
 // 更新编码器圈数，确认四台电机均已使能、反馈正常且未过温。
 static int Motor_GetFeedback(uint32_t now)
@@ -192,16 +236,23 @@ static void Motor_CheckState(int ready, uint32_t now)
 {
     // 串口中断可能在读取期间发布新帧，确保按键和时间来自同一帧。
     uint32_t frames, last_rx;
-    uint8_t buttons;
+    uint8_t buttons, knob;
     do
     {
         frames = g_rc.frames;
         last_rx = g_rc.last_rx_ms;
         buttons = g_rc.buttons_u;
+        knob = g_rc.pot_l;
     } while (frames != g_rc.frames);
     int online = frames && HAL_GetTick() - last_rx <= RC_TIMEOUT_MS;
     uint8_t down = buttons & RC_SWITCH_1_MASK;
     Wheel_CheckSwitch(online, buttons);
+    Balance_Check(online, buttons, knob, ready, now);
+    if (!(buttons & RC_SWITCH_3_MASK)) {
+        ctrl.active = ctrl.switch_armed = 0;
+        g_left_path_run = 0;
+        return;
+    }
 
     if (ctrl.active && !ready)
         g_path_fault = 1;
@@ -308,16 +359,19 @@ static void Motor_Send(void)
         uint8_t id = joint_ids[k];
         const uint8_t *cmd = ctrl.enabled[id] ? zero_iq : enable;
         uint8_t speed_frame[8] = {0xA2};
-        if (ctrl.active)
+        if (ctrl.active || g_wheel.balancing)
         {
-            float speed_dps = fmaxf(-144.0f, fminf(144.0f, ctrl.feed[id] + 40.0f * g_joint_error_deg[id]));
+            float limit = g_wheel.balancing ? 360.0f : 144.0f;
+            float speed_dps = fmaxf(-limit, fminf(limit, ctrl.feed[id] + 40.0f * g_joint_error_deg[id]));
             uint32_t raw = (uint32_t)(int32_t)lroundf(100.0f * speed_dps);
             for (unsigned i = 0; i < 4; ++i)
                 speed_frame[4 + i] = (uint8_t)(raw >> (8 * i));
             cmd = speed_frame;
         }
-        if (!CanTx_Enqueue(TX_JOINT, 0x140U + id, cmd, 4U, &joint_tx[id]) && ctrl.active)
-            g_path_fault = 4;
+        if (!CanTx_Enqueue(TX_JOINT, 0x140U + id, cmd, 4U, &joint_tx[id])) {
+            if (ctrl.active) g_path_fault = 4;
+            if (g_wheel.balancing) Wheel_BalanceRequest(1, 0, 0, HAL_GetTick());
+        }
         if (g_path_fault)
         {
             ctrl.active = 0;

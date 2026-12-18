@@ -1,4 +1,5 @@
 #include "bsp_imu.h"
+#include "bsp_time.h"
 #include "usart.h"
 #include "cmsis_os2.h"
 #include <string.h>
@@ -44,6 +45,8 @@ void BSP_IMU_Wait(void)
 
 void BSP_IMU_OnReceive(uint16_t size)
 {
+    const uint32_t rx_us = BSP_TimeUs();
+    const uint32_t tick = HAL_GetTick();
     const uint8_t *src = dma[active];
     active ^= 1U;
     StartDMA();
@@ -58,7 +61,9 @@ void BSP_IMU_OnReceive(uint16_t size)
     ImuBlock *slot = &queue[head];
     memcpy(slot->data, src, size);
     slot->size = size;
-    slot->tick = HAL_GetTick();
+    slot->tick = tick;
+    slot->rx_us = rx_us;
+    BSP_IMU_CaptureMotors(slot->motors);
     slot->sequence = sequence;
     __DMB();
     head = next;

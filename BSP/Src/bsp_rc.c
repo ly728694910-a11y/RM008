@@ -12,7 +12,8 @@ static unsigned used;
 static uint8_t FrameCRC(void)
 {
     uint8_t crc = 0;
-    for (unsigned i = 0; i < RC_FRAME_SIZE - 1; ++i) {
+    for (unsigned i = 0; i < RC_FRAME_SIZE - 1; ++i)
+    {
         crc ^= frame[i];
         for (unsigned bit = 0; bit < 8; ++bit)
             crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x07 : 0));
@@ -22,7 +23,8 @@ static uint8_t FrameCRC(void)
 
 static void SaveFrame(void)
 {
-    for (unsigned i = 0; i < RC_FRAME_SIZE; ++i) g_rc.raw[i] = frame[i];
+    for (unsigned i = 0; i < RC_FRAME_SIZE; ++i)
+        g_rc.raw[i] = frame[i];
     g_rc.lx = frame[2];
     g_rc.ly = frame[3];
     g_rc.rx = frame[4];
@@ -39,26 +41,33 @@ static void SaveFrame(void)
 // 空闲中断可能落在一帧中间。保留残帧，校验失败时从下一个可能的帧头继续。
 static void ReceiveByte(uint8_t byte)
 {
-    if (!used && byte != 0x12) return;
-    if (used == 1 && byte != 0x13) {
+    if (!used && byte != 0x12)
+        return;
+    if (used == 1 && byte != 0x13)
+    {
         used = (byte == 0x12);
         return;
     }
     frame[used++] = byte;
-    if (used < RC_FRAME_SIZE) return;
-    if (FrameCRC() == frame[RC_FRAME_SIZE - 1]) {
+    if (used < RC_FRAME_SIZE)
+        return;
+    if (FrameCRC() == frame[RC_FRAME_SIZE - 1])
+    {
         SaveFrame();
         used = 0;
         return;
     }
     ++g_rc.crc_errors;
     unsigned i = 1;
-    while (i < used) {
-        if (frame[i] == 0x12 && (i + 1 == used || frame[i + 1] == 0x13)) break;
+    while (i < used)
+    {
+        if (frame[i] == 0x12 && (i + 1 == used || frame[i + 1] == 0x13))
+            break;
         ++i;
     }
     used -= i;
-    if (used) memmove(frame, frame + i, used);
+    if (used)
+        memmove(frame, frame + i, used);
 }
 
 void BSP_RC_Start(void)
@@ -75,7 +84,8 @@ void BSP_RC_OnReceive(uint16_t size)
     current ^= 1U;
     BSP_RC_Start();
     g_rc.bytes += size;
-    for (unsigned i = 0; i < size; ++i) ReceiveByte(data[i]);
+    for (unsigned i = 0; i < size; ++i)
+        ReceiveByte(data[i]);
 }
 
 void BSP_RC_OnError(void)

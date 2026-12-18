@@ -1,5 +1,6 @@
 #include "motor_torque.h"
 #include "bsp_can.h"
+#include "bsp_time.h"
 #include <math.h>
 
 volatile MotorTorque g_torque[MOTOR_SCAN_MAX_ID + 1]; /* ID 1..5, index 0 unused */
@@ -18,6 +19,7 @@ static uint16_t LE16(const uint8_t *p)
 void MotorTorque_Feedback(uint8_t id, const uint8_t data[8])
 {
     if (!id || id > MOTOR_SCAN_MAX_ID) return;
+    const uint32_t rx_us = BSP_TimeUs();
     g_torque[id].feedback = (MotorStatus){
         .temperature_c = (int8_t)data[1],
         .iq_raw = (int16_t)LE16(data + 2),
@@ -25,6 +27,7 @@ void MotorTorque_Feedback(uint8_t id, const uint8_t data[8])
         .encoder_raw = LE16(data + 6)
     };
     g_torque[id].last_rx = HAL_GetTick();
+    g_torque[id].last_rx_us = rx_us;
     ++g_torque[id].received;
 }
 

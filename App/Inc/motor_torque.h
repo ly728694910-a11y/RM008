@@ -8,7 +8,8 @@ typedef struct {
     float target_nm;
     int16_t command_raw;
     MotorStatus feedback;
-    uint32_t received, last_rx;
+    uint32_t received, last_rx; // last_rx in ms
+    uint32_t last_rx_us; // TIM2 at feedback reception
     uint8_t fault;
 } MotorTorque;
 

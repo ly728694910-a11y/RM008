@@ -1,4 +1,5 @@
 #include "bsp_m3508.h"
+#include "bsp_time.h"
 
 static volatile WheelFeedback motors[WHEEL_COUNT];
 
@@ -10,6 +11,7 @@ static uint16_t ReadBE(const uint8_t *p)
 void M3508_ParseFeedback(uint32_t id, const uint8_t data[8], uint32_t now)
 {
     if (id != 0x202 && id != 0x203) return;
+    const uint32_t rx_us = BSP_TimeUs();
     uint16_t angle = ReadBE(data);
     if (angle >= 8192) return;
     volatile WheelFeedback *m = &motors[id - 0x202];
@@ -18,6 +20,7 @@ void M3508_ParseFeedback(uint32_t id, const uint8_t data[8], uint32_t now)
     m->current = (int16_t)ReadBE(data + 4);
     m->temperature = data[6];
     m->last_rx = now;
+    m->last_rx_us = rx_us;
     ++m->received;
 }
 
