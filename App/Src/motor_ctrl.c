@@ -10,12 +10,25 @@
 #include "motor_torque.h"
 #include "left_foot_path.h"
 #include "leg_height.h"
+#include "lqr.h"
+#include "vmc.h"
 #include <math.h>
 #include <stdlib.h>
 
 // 实测第一杆拨下为 1，推上为 0。正常遥控帧间隔约 73 ms。
 #define RC_SWITCH_1_MASK (1U << 4)
 #define RC_TIMEOUT_MS 300U
+// VMC 平衡：0xA1 扭矩换算同 RM_008(1)，原始值 ±375 约 ±9.6 Nm。
+#define TORQUE_RAW_PER_NM 39.0625f
+#define TORQUE_RAW_LIMIT 375L
+#define JOINT_FEEDBACK_MS 50  // VMC 腿运行中关节反馈/发送超时
+
+// 第三杆推上后腿由 VMC 扭矩撑住（1），与轮子 LQR 是否运行无关。
+volatile uint8_t g_legs_vmc;
+// 最近一次腿撤扭原因：1 第三杆拨下，2 遥控失联，3 拨杆模式冲突或轨迹运行，
+// 4 关节反馈/发送异常或过温，5 VMC 或运动学无解。g_leg_exits 为非拨杆撤扭次数。
+volatile uint8_t g_leg_exit;
+volatile uint32_t g_leg_exits;
 
 typedef struct
 {
@@ -145,6 +158,7 @@ typedef struct
     int64_t origin[6];
     uint32_t stage, point, since, settled, duration;
     float phase, rate, feed[6];
+    int16_t torque_raw[6];  // VMC 0xA1 关节扭矩原始值（已乘安装方向）
     int reached;
 } MotorControlState;
 
@@ -153,6 +167,105 @@ static MotorControlState ctrl;
 static volatile CanTxResult joint_tx[6];
 static uint8_t balance_armed;
 
+#if BALANCE_JOINT_VMC
+// 输出轴广义角速度，rad/s。反馈为转子 1 dps/LSB，减速比 8。
+static float JointRate(uint8_t id)
+{
+    return joint_dir[id] * g_torque[id].feedback.speed_raw * (0.01745329252f / 8.0f);
+}
+
+// 以指令足端位置为目标计算双腿 VMC，写入四关节扭矩。输入或几何无效时返回 0。
+static int Balance_Vmc(void)
+{
+    static const uint8_t leg_of[6] = {[1] = VMC_LEFT, [2] = VMC_LEFT, [3] = VMC_RIGHT, [5] = VMC_RIGHT};
+    LqrResult s = g_lqr;
+    VmcInput in = {
+        .leg = {
+            [VMC_LEFT]  = {g_joint[2].angle_rad, g_joint[1].angle_rad, JointRate(2), JointRate(1)},
+            [VMC_RIGHT] = {g_joint[3].angle_rad, g_joint[5].angle_rad, JointRate(3), JointRate(5)},
+        },
+        .target_x_mm = g_height.command_x_mm,
+        .target_y_mm = g_height.command_y_mm,
+        .wheel_rad_s = (g_wheel.rpm[WHEEL_LEFT] + g_wheel.rpm[WHEEL_RIGHT]) * (0.5f * 6.283185307f / 60.0f),
+        .roll_rad = s.roll_rad,
+        .roll_rate_rad_s = s.roll_rate_rad_s,
+        .pitch_rad = s.pitch_rad,
+    };
+    if (!VMC_Update(&in))
+        return 0;
+    for (unsigned k = 0; k < JOINT_COUNT; ++k) {
+        uint8_t id = joint_ids[k];
+        unsigned leg = leg_of[id];
+        float tau = joint_col[id] == 0 ? g_vmc.tau_alpha[leg] : g_vmc.tau_beta[leg];
+        long raw = lroundf(joint_dir[id] * tau * TORQUE_RAW_PER_NM);
+        ctrl.torque_raw[id] = (int16_t)(raw > TORQUE_RAW_LIMIT ? TORQUE_RAW_LIMIT :
+                                        raw < -TORQUE_RAW_LIMIT ? -TORQUE_RAW_LIMIT : raw);
+    }
+    return 1;
+}
+
+static void Legs_Off(uint8_t reason)
+{
+    if (g_legs_vmc) {
+        g_leg_exit = reason;
+        if (reason != 1) ++g_leg_exits;
+    }
+    g_legs_vmc = 0;
+}
+
+// RM_008(1) 接入方式：第三杆推上即由 VMC 把腿撑到 120 mm + 旋钮，不加起立斜坡。
+// 腿只因拨杆、遥控失联、关节反馈异常或 VMC 无解撤扭；轮子 LQR 退出不影响腿。
+// 机械零位每次上电只取一次，再次进入需回到折叠位 2° 以内。
+static void Balance_Check(int online, uint8_t buttons, uint8_t knob, int ready, uint32_t now)
+{
+    static int64_t home[6];
+    static int calibrated;
+    int requested = !(buttons & RC_SWITCH_3_MASK);
+    int neutral = (buttons & RC_SWITCH_1_MASK) && (buttons & RC_SWITCH_2_MASK);
+    int feedback = ready;
+    for (unsigned k = 0; k < JOINT_COUNT; ++k) {
+        uint8_t id = joint_ids[k];
+        if (joint_tx[id] != CAN_TX_OK || (int32_t)(now - g_torque[id].last_rx) > JOINT_FEEDBACK_MS)
+            feedback = 0;
+    }
+    uint8_t reason = !requested ? 1 : !online ? 2 :
+                     (!neutral || ctrl.active || g_path_fault) ? 3 : !feedback ? 4 : 0;
+    int entry = !reason && balance_armed && knob <= HEIGHT_KNOB_ZERO;
+    for (unsigned k = 0; k < JOINT_COUNT; ++k) {
+        uint8_t id = joint_ids[k];
+        if (!requested) continue;
+        if (!calibrated) home[id] = EncoderCount(id);
+        float actual = (EncoderCount(id) - home[id]) * (360.0f / (65536.0f * 8.0f));
+        g_joint[id].angle_rad = startup_rad[id] + joint_dir[id] * actual * 0.01745329252f;
+        g_joint_error_deg[id] = 0;
+        ctrl.feed[id] = 0;
+        if (fabsf(actual) > 2.0f || abs((int)g_torque[id].feedback.speed_raw) > 480)
+            entry = 0;
+    }
+    if (g_legs_vmc && reason) {
+        Legs_Off(reason);
+    } else if (!g_legs_vmc && entry) {
+        g_legs_vmc = 1;
+        calibrated = 1;
+        Height_Reset(knob);
+        VMC_Reset();
+    }
+    if (g_legs_vmc && !(Height_Track(knob, g_joint[2].angle_rad, g_joint[1].angle_rad,
+                                     g_joint[3].angle_rad, g_joint[5].angle_rad) &&
+                        Balance_Vmc()))
+        Legs_Off(5);
+    if (!g_legs_vmc) {
+        for (unsigned k = 0; k < JOINT_COUNT; ++k)
+            ctrl.torque_raw[joint_ids[k]] = 0;
+        Height_Reset(knob);
+        VMC_Reset();
+    }
+    // 轮子 LQR 只在腿已撑起时运行，腿撑着期间可在机身扶正、静止时自行进入。
+    Wheel_BalanceRequest(requested, g_legs_vmc, g_legs_vmc, now);
+    balance_armed = online && !requested && neutral && !ctrl.active && !g_path_fault &&
+                    feedback && knob <= HEIGHT_KNOB_ZERO;
+}
+#else
 // Capture the mechanical datum once per boot, never re-zero at a raised pose.
 static void Balance_Check(int online, uint8_t buttons, uint8_t knob, int ready, uint32_t now)
 {
@@ -194,6 +307,7 @@ static void Balance_Check(int online, uint8_t buttons, uint8_t knob, int ready, 
     else if (requested) Height_Reset(knob);
     balance_armed = online && !requested && neutral && ok;
 }
+#endif
 
 // 更新编码器圈数，确认四台电机均已使能、反馈正常且未过温。
 static int Motor_GetFeedback(uint32_t now)
@@ -236,17 +350,20 @@ static void Motor_CheckState(int ready, uint32_t now)
 {
     // 串口中断可能在读取期间发布新帧，确保按键和时间来自同一帧。
     uint32_t frames, last_rx;
-    uint8_t buttons, knob;
+    uint8_t buttons, knob, ly, rx;
     do
     {
         frames = g_rc.frames;
         last_rx = g_rc.last_rx_ms;
         buttons = g_rc.buttons_u;
         knob = g_rc.pot_l;
+        ly = g_rc.ly;
+        rx = g_rc.rx;
     } while (frames != g_rc.frames);
     int online = frames && HAL_GetTick() - last_rx <= RC_TIMEOUT_MS;
     uint8_t down = buttons & RC_SWITCH_1_MASK;
     Wheel_CheckSwitch(online, buttons);
+    Wheel_SetSticks(ly, rx);
     Balance_Check(online, buttons, knob, ready, now);
     if (!(buttons & RC_SWITCH_3_MASK)) {
         ctrl.active = ctrl.switch_armed = 0;
@@ -359,7 +476,15 @@ static void Motor_Send(void)
         uint8_t id = joint_ids[k];
         const uint8_t *cmd = ctrl.enabled[id] ? zero_iq : enable;
         uint8_t speed_frame[8] = {0xA2};
-        if (ctrl.active || g_wheel.balancing)
+        uint8_t torque_frame[8] = {0xA1};
+        if (BALANCE_JOINT_VMC && g_legs_vmc)
+        {
+            uint16_t raw = (uint16_t)ctrl.torque_raw[id];
+            torque_frame[4] = (uint8_t)raw;
+            torque_frame[5] = (uint8_t)(raw >> 8);
+            cmd = torque_frame;
+        }
+        else if (ctrl.active || (!BALANCE_JOINT_VMC && g_wheel.balancing))
         {
             float limit = g_wheel.balancing ? 360.0f : 144.0f;
             float speed_dps = fmaxf(-limit, fminf(limit, ctrl.feed[id] + 40.0f * g_joint_error_deg[id]));

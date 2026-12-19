@@ -18,6 +18,7 @@ void Height_Reset(uint8_t knob)
         .knob_filtered = (float)knob,
         .target_y_mm = foot_y0,
         .command_y_mm = foot_y0,
+        .command_x_mm = foot_x0,
         .measured_y_mm = foot_y0,
     };
 }
@@ -63,13 +64,9 @@ static int SolveDelta(float y, float *da, float *db)
     return isfinite(*da) && isfinite(*db);
 }
 
-int Height_Update(uint8_t knob, float la, float lb, float ra, float rb)
+// RM_008(1) pot low-pass + 0.5x target-increment feedforward + 0.85/0.15 smoothing.
+static void SmoothKnob(uint8_t knob, float *kf_out, float *remote_out)
 {
-    float ly = FootY(la, lb), ry = FootY(ra, rb);
-    if (!isfinite(ly) || !isfinite(ry))
-        return 0;
-
-    // RM_008(1) pot low-pass + 0.5x target-increment feedforward + 0.85/0.15 smoothing.
     float kf = g_height.knob_filtered + 0.02f * ((float)knob - g_height.knob_filtered);
     float filt_remote = kf <= (float)HEIGHT_KNOB_ZERO ? 0.0f :
         HEIGHT_TRAVEL_MM * (kf - (float)HEIGHT_KNOB_ZERO) / (float)(255U - HEIGHT_KNOB_ZERO);
@@ -78,7 +75,38 @@ int Height_Update(uint8_t knob, float la, float lb, float ra, float rb)
     last_filt_remote = filt_remote;
     float dynamic_remote = filt_remote + 0.5f * diff;
     float remote = g_height.remote_mm * 0.85f + dynamic_remote * 0.15f;
-    remote = fmaxf(0.0f, fminf(HEIGHT_TRAVEL_MM, remote));
+    *kf_out = kf;
+    *remote_out = fmaxf(0.0f, fminf(HEIGHT_TRAVEL_MM, remote));
+}
+
+int Height_Track(uint8_t knob, float la, float lb, float ra, float rb)
+{
+    float ly = FootY(la, lb), ry = FootY(ra, rb);
+    if (!isfinite(ly) || !isfinite(ry))
+        return 0;
+    float kf, remote;
+    SmoothKnob(knob, &kf, &remote);
+    float y = HEIGHT_START_MM + remote;
+    g_height = (LegHeight){
+        .knob = knob,
+        .knob_filtered = kf,
+        .remote_mm = remote,
+        .target_y_mm = y,
+        .command_y_mm = y,
+        .command_x_mm = HEIGHT_TARGET_X_MM,
+        .measured_y_mm = 0.5f * (ly + ry),
+    };
+    return 1;
+}
+
+int Height_Update(uint8_t knob, float la, float lb, float ra, float rb)
+{
+    float ly = FootY(la, lb), ry = FootY(ra, rb);
+    if (!isfinite(ly) || !isfinite(ry))
+        return 0;
+
+    float kf, remote;
+    SmoothKnob(knob, &kf, &remote);
 
     float target_y = HEIGHT_START_MM + remote;
     float prev_y = g_height.command_y_mm;
@@ -114,6 +142,7 @@ int Height_Update(uint8_t knob, float la, float lb, float ra, float rb)
         .remote_mm = remote,
         .target_y_mm = target_y,
         .command_y_mm = y,
+        .command_x_mm = FootX(y),
         .measured_y_mm = 0.5f * (ly + ry),
         .delta_deg = {da, db},
         .rate_dps = {(da - prev_da) / dt_s, (db - prev_db) / dt_s},

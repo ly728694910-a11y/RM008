@@ -22,7 +22,7 @@ static const float deg_to_rad = 0.01745329252f;
 static const float wheel_radius_m = 0.07f;
 volatile LqrResult g_lqr;
 
-float LQR_Torque(const LqrResult *s, float origin_m)
+float LQR_Torque(const LqrResult *s, float target_pos_m, float target_vel_m_s)
 {
     float h_mm = g_height.measured_y_mm;
     float index = h_mm > 85.0f ? (h_mm < 285.0f ? (h_mm - 85.0f) * 0.04f : 8.0f) : 0.0f;
@@ -32,7 +32,8 @@ float LQR_Torque(const LqrResult *s, float origin_m)
     for (unsigned j = 0; j < 4; ++j)
         k[j] = K[i][j] + frac * (K[i + 1][j] - K[i][j]);
     return -(k[0] * s->pitch_rad + k[1] * s->pitch_rate_rad_s +
-             k[2] * (s->position_m - origin_m) + k[3] * s->velocity_m_s);
+             k[2] * (s->position_m - target_pos_m) +
+             k[3] * (s->velocity_m_s - target_vel_m_s));
 }
 
 static void Publish(const LqrResult *y)
@@ -67,6 +68,9 @@ void LQR_Update(const AlignSnapshot *s, uint32_t now_ms)
 
     y.pitch_rad = imu->Pitch * deg_to_rad;
     y.pitch_rate_rad_s = imu->Gyro_Y * deg_to_rad;
+    y.yaw_rate_rad_s = imu->Gyro_Z * deg_to_rad;
+    y.roll_rad = imu->Roll * deg_to_rad;
+    y.roll_rate_rad_s = imu->Gyro_X * deg_to_rad;
     // Right wheel is mirrored. The feedback reports rotor rpm.
     float rpm = (s->motors[ALIGN_LEFT].speed - s->motors[ALIGN_RIGHT].speed)
                 * 0.5f / WHEEL_RATIO;
@@ -81,7 +85,7 @@ void LQR_Update(const AlignSnapshot *s, uint32_t now_ms)
     y.segment = segment;
     prev_ms = imu->angle_ms;
     // Upright, stationary reference at the start of this segment.
-    y.torque_nm = LQR_Torque(&y, 0.0f);
+    y.torque_nm = LQR_Torque(&y, 0.0f, 0.0f);
     y.held = s->state[ALIGN_LEFT] == ALIGN_HELD ||
              s->state[ALIGN_RIGHT] == ALIGN_HELD ||
              imu->angle_us - imu->gyro_us > 5000U;

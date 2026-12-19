@@ -21,6 +21,7 @@ typedef struct {
     float remote_mm;       // RM_008(1) smoothed knob increment (0..150 mm)
     float target_y_mm;     // desired foot Y: startHeight + remote_mm (120..270 mm)
     float command_y_mm;    // rate-limited commanded foot Y (83.76..270 mm)
+    float command_x_mm;    // foot X for command_y_mm (73.25 -> 75 mm during stand-up)
     float measured_y_mm;   // FK average foot Y (mm), 83.76 mm at folded startup
     float delta_deg[2];    // alpha, beta relative to folded startup pose (deg)
     float rate_dps[2];     // output shaft feedforward speed for alpha, beta (deg/s)
@@ -30,4 +31,8 @@ extern volatile LegHeight g_height;
 void Height_Reset(uint8_t knob);
 int Height_Update(uint8_t knob, float left_alpha, float left_beta,
                   float right_alpha, float right_beta);
+// VMC (RM_008(1) style): target = 120 mm + smoothed knob, x = 75 mm, no stand-up ramp.
+// Updates knob smoothing and FK height only.
+int Height_Track(uint8_t knob, float left_alpha, float left_beta,
+                 float right_alpha, float right_beta);
 #endif
